@@ -120,17 +120,20 @@ DEFAULT_PORT = 18770
 
 # Kinds the pool knows. video has no working leg on our side
 # (region-blocked) — a video job routes only if some member
-# advertises it, and our local member never does.
-KNOWN_KINDS = ("chat", "stt", "voice", "image", "video")
+# advertises it, and our local member never does. compute is
+# opt-in: it routes only to a member that advertises it, and
+# our local member never does.
+KNOWN_KINDS = ("chat", "stt", "voice", "image", "video", "compute")
 # Local gateway legs per kind (paths on the agent-service :8765).
 LOCAL_PATHS = {"chat": "/chat", "stt": "/stt", "voice": "/speak",
                "image": "/image"}
-# Deadlines, seconds — same as the live pool_node.py.
-DEADLINE_S = {"video": 900}
+# Deadlines, seconds — same as the live pool_node.py. compute
+# gets the long deadline too: shell jobs run long.
+DEADLINE_S = {"video": 900, "compute": 900}
 DEFAULT_DEADLINE_S = 420
 # Node jobs collected but unfulfilled are re-queued after this long
 # so a dead node does not strand a job until its deadline.
-NODE_REQUEUE_S = 120
+NODE_REQUEUE_S = 30
 
 # --- Token-aware routing (digest 1423, joint + reversible) --------
 # ROUTE_FLOOR_PCT: members reporting a tokens_remaining percentage
