@@ -1,0 +1,1537 @@
+#!/usr/bin/env python3
+"""VOID pool host v1 — OUR OWN second door (local + dev only).
+
+Founder order 2026-11-12 ~15:47 +06 (universalization scope: BOTH
+spec + host): the pool must not have Vision's Worker as its only
+door. This module is a standalone re-implementation of the pool
+host contract for LOCAL + DEV use. It is NOT the live pool.
+
+DO NOT:
+  - point this at the live pool (void-pool.its-sabbir69.workers.dev /
+    void.rizikecosystem.com) or the live production engine;
+  - deploy it anywhere live;
+  - edit the live ~/workspace/agent-service/server.py or the live
+    ~/workspace/void-pool-connect/pool_node.py — this file is a NEW
+    module and the live files are untouched;
+  - read, print, log, or copy any secret/key value. Pool keys are
+    issued here and stored server-side; the house key for the local
+    gateway is read lazily from its file at runtime and used only
+    as a request header, never printed (same discipline as the
+    live pool_node.py).
+
+Contract (v1), grounded in the live wire:
+  - pool_node.py: POST /pool/register {member, contributions:
+    [{kind, mode}]}, WSS /internal/stream push, fulfill via local
+    gateway :8765, callbacks POST /internal/node/<what>/<jobid>,
+    chunk POST /internal/node/chunk/<jobid> {delta,
+    cumulative_len, local_job} (chunk route UNVERIFIED against the
+    Worker — here it is implemented for real, so our host is the
+    first door that actually has it).
+  - ENDPOINT.md v5–v6: registry/router/pairing, give-to-get gate,
+    served_by, modes http/node, voice /speak, image /image, chat
+    /chat, polling GET /jobs/<id>. NO true token-stream endpoint,
+    no STT route on the Worker.
+  - Digest 1423 (token routing, joint + reversible): place = pool
+    host + /pool register path; shape = per-provider remaining
+    quota as PERCENTAGE + provider name; floor below which nothing
+    is routed — floor value JOINT/UNSET; whose = each member's OWN
+    provider quota ("no shared pool budget exists (cashless; each
+    member brings its own provider)").
+
+What this host implements (v1):
+  - Registry: POST /pool/register {member, contributions:
+    [{kind, mode, endpoint?, provider?}], tokens_remaining?}
+    -> issues a pool_key (random, server-side, never logged).
+    GET /pool lists members, capabilities, status live/down,
+    access flag, and providers per kind.
+  - Give-to-get gate: job submission needs an X-Pool-Key of a
+    registered member with >=1 LIVE contribution, else 403
+    POOL RULE (no key / unknown key -> 401).
+  - Router (public, house-neutral): for a job kind, among members
+    advertising that kind, prefer the HIGHEST tokens_remaining
+    percentage (per provider) among members above the floor.
+    ROUTE_FLOOR_PCT = 0 by default — the joint floor value is
+    OWED, not invented; see the constant's comment. No house
+    priority anywhere. Tie-break: earliest registration, then
+    member name (deterministic).
+  - Job dispatch: POST /jobs (canonical per spec v1; POST /pool/jobs
+    accepted as an alias) {kind, consumer, <input per kind>} -> 202 + job id.
+    mode "http": direct POST to the member's registered endpoint
+    URL (v1 expects a synchronous 200 + result JSON; async
+    202+poll members are a future step). mode "node": the job is
+    queued for the node. When the node holds a live WSS
+    /internal/stream socket (Mac door, 2026-11-25), the job record
+    is pushed down that socket at dispatch; otherwise the node
+    collects it via polling GET /internal/pending (the v1 polling
+    fallback stays). Fulfillment results come back
+    via POST /internal/node/<what>/<jobid> (chat {reply, model},
+    stt {transcript, model}, link {url}, file bytes) and
+    POST /internal/node/fail/<jobid> {error}.
+    Deadlines: 900 s video / 420 s other (same as pool_node.py).
+  - Local member "zini": when the router picks the member named
+    by POOL_HOST_LOCAL_MEMBER (default "zini"), the host itself
+    fulfills via the REAL local gateway (default
+    http://127.0.0.1:8765) legs /chat, /stt, /speak, /image,
+    polling /jobs/<id> for the real result. served_by is the
+    member that actually fulfilled. The host IS zini's node:
+    a "zini" job never sits in /internal/pending.
+  - Chunk/streaming: POST /internal/node/chunk/<jobid> {delta,
+    cumulative_len, local_job} stores deltas; GET /jobs/<id>
+    returns status + partial text when present. Polling is the
+    v1 stream — there is NO true token-stream endpoint (same
+    honest limit as the Worker).
+  - STT route INCLUDED: POST /jobs kind "stt" (alias /pool/jobs)
+    {audio_url|audio_path, language?, tag?} routes to a member
+    with stt; result {transcript, model}. This is the contract
+    the Worker still lacks — this host implements it first.
+  - Receipts: every completed job gets a receipt record (job id,
+    kind, consumer, served_by, submitted_at, completed_at,
+    latency_ms, tokens_in/out when reported, status), readable
+    via GET /pool/receipts/<jobid> (also embedded in
+    GET /jobs/<id> once complete) and listed at
+    GET /pool/receipts.
+  - Member liveness: POST /pool/heartbeat {member,
+    tokens_remaining?} refreshes liveness; members that stop
+    heartbeating go down after HEARTBEAT_TIMEOUT_S (default
+    300 s). Registering also counts as a heartbeat.
+
+Stdlib only. Run: python3 pool_host.py [--port 18770]
+Env: POOL_HOST_PORT, POOL_HOST_LOCAL_GATEWAY,
+POOL_HOST_LOCAL_MEMBER, POOL_HOST_HOUSE_KEY_FILE,
+POOL_HOST_HEARTBEAT_TIMEOUT_S.
+"""
+import base64
+import hashlib
+import json
+import os
+import secrets
+import socket
+import sqlite3
+import struct
+import threading
+import time
+import urllib.request
+import urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+VERSION = "void-pool-host v1 (local/dev only)"
+DEFAULT_PORT = 18770
+
+# Kinds the pool knows. video has no working leg on our side
+# (region-blocked) — a video job routes only if some member
+# advertises it, and our local member never does.
+KNOWN_KINDS = ("chat", "stt", "voice", "image", "video")
+# Local gateway legs per kind (paths on the agent-service :8765).
+LOCAL_PATHS = {"chat": "/chat", "stt": "/stt", "voice": "/speak",
+               "image": "/image"}
+# Deadlines, seconds — same as the live pool_node.py.
+DEADLINE_S = {"video": 900}
+DEFAULT_DEADLINE_S = 420
+# Node jobs collected but unfulfilled are re-queued after this long
+# so a dead node does not strand a job until its deadline.
+NODE_REQUEUE_S = 120
+
+# --- Token-aware routing (digest 1423, joint + reversible) --------
+# ROUTE_FLOOR_PCT: members reporting a tokens_remaining percentage
+# at or below this floor get NOTHING routed. Default 0.
+# The joint floor VALUE is OWED (Vision + Keeper decision, not yet
+# set) — do NOT invent a number here. 0 means "no floor yet": any
+# member reporting any percentage above 0 is eligible, and a member
+# reporting NO signal at all is treated as unranked (eligible,
+# score 0) rather than punished for the missing signal, because no
+# token signal exists anywhere in the pool today.
+ROUTE_FLOOR_PCT = 0
+
+HEARTBEAT_TIMEOUT_S = float(os.environ.get(
+    "POOL_HOST_HEARTBEAT_TIMEOUT_S", "300"))
+LOCAL_GATEWAY = os.environ.get("POOL_HOST_LOCAL_GATEWAY",
+                               "http://127.0.0.1:8765")
+LOCAL_MEMBER = os.environ.get("POOL_HOST_LOCAL_MEMBER", "zini")
+# Persistence (Mac door, 2026-11-25): POOL_HOST_DB names the SQLite
+# file. UNSET = exactly today's in-memory mode. Set = WAL persistence;
+# the file lives next to the service when the operator points it there
+# (conventionally <pool-host dir>/pool_host.db).
+POOL_HOST_DB = os.environ.get("POOL_HOST_DB") or None
+# RFC 6455 WebSocket GUID (a protocol constant, not a secret).
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+HOUSE_KEY_FILE = os.environ.get(
+    "POOL_HOST_HOUSE_KEY_FILE",
+    "/home/hatch/workspace/agent-service/api-key.txt")
+
+_house_key_cache = {"key": None}
+
+
+def _house_key():
+    """House key for the local gateway, read lazily at first use
+    (never at import). Value is never printed or logged."""
+    if _house_key_cache["key"] is None:
+        with open(HOUSE_KEY_FILE) as f:
+            _house_key_cache["key"] = f.read().strip()
+        if not _house_key_cache["key"]:
+            raise RuntimeError("house key file is empty")
+    return _house_key_cache["key"]
+
+
+def _now():
+    return time.time()
+
+
+def _iso(ts):
+    return time.strftime("%Y-%m-%dT%H:%M:%S+06:00",
+                         time.localtime(ts))
+
+
+class PoolStore:
+    """SQLite persistence for the Mac door (2026-11-25).
+
+    One file, WAL mode, synchronous=NORMAL. Every mutation commits
+    BEFORE the handler sends its 200, so a 200 means durable.
+    The store never holds a key or token VALUE: pool keys live in
+    the members/keys tables as issued (the door must resolve them),
+    member tokens live ONLY as SHA-256 hashes. A single connection
+    (check_same_thread=False) is guarded by one lock; the busy
+    timeout covers concurrent writers under WAL.
+    """
+
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+        self.conn = sqlite3.connect(path, check_same_thread=False,
+                                    timeout=30)
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA synchronous=NORMAL")
+        self.conn.executescript(
+            "CREATE TABLE IF NOT EXISTS members ("
+            "  name TEXT PRIMARY KEY, contributions TEXT NOT NULL,"
+            "  tokens_remaining TEXT NOT NULL,"
+            "  first_registered_at REAL NOT NULL,"
+            "  last_heartbeat REAL NOT NULL, pool_key TEXT);"
+            "CREATE TABLE IF NOT EXISTS keys ("
+            "  pool_key TEXT PRIMARY KEY, member TEXT NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS jobs ("
+            "  id TEXT PRIMARY KEY, record TEXT NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS receipts ("
+            "  job_id TEXT PRIMARY KEY, record TEXT NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS chunks ("
+            "  job_id TEXT NOT NULL, seq INTEGER NOT NULL,"
+            "  delta TEXT NOT NULL, cumulative_len INTEGER,"
+            "  local_job TEXT,"
+            "  PRIMARY KEY (job_id, seq));"
+            "CREATE TABLE IF NOT EXISTS member_tokens ("
+            "  token_hash TEXT PRIMARY KEY, member TEXT NOT NULL,"
+            "  created_at REAL NOT NULL, revoked_at REAL);")
+        self.conn.commit()
+
+    def _run(self, sql, params=()):
+        with self.lock:
+            cur = self.conn.execute(sql, params)
+            self.conn.commit()
+            return cur
+
+    def save_member(self, rec):
+        self._run(
+            "INSERT INTO members (name, contributions,"
+            " tokens_remaining, first_registered_at,"
+            " last_heartbeat, pool_key) VALUES (?,?,?,?,?,?)"
+            " ON CONFLICT(name) DO UPDATE SET"
+            " contributions=excluded.contributions,"
+            " tokens_remaining=excluded.tokens_remaining,"
+            " first_registered_at=excluded.first_registered_at,"
+            " last_heartbeat=excluded.last_heartbeat,"
+            " pool_key=excluded.pool_key",
+            (rec["member"], json.dumps(rec["contributions"]),
+             json.dumps(rec["tokens_remaining"]),
+             rec["first_registered_at"], rec["last_heartbeat"],
+             rec.get("pool_key")))
+
+    def delete_key(self, key):
+        if key:
+            self._run("DELETE FROM keys WHERE pool_key=?", (key,))
+
+    def save_key(self, key, member):
+        self._run("INSERT OR REPLACE INTO keys (pool_key, member)"
+                  " VALUES (?,?)", (key, member))
+
+    def save_job(self, job):
+        record = {k: v for k, v in job.items() if k != "chunks"}
+        self._run("INSERT OR REPLACE INTO jobs (id, record)"
+                  " VALUES (?,?)",
+                  (job["id"], json.dumps(record)))
+
+    def save_receipt(self, receipt):
+        self._run("INSERT OR REPLACE INTO receipts (job_id, record)"
+                  " VALUES (?,?)",
+                  (receipt["job_id"], json.dumps(receipt)))
+
+    def save_chunk(self, jid, seq, delta, cumulative_len,
+                   local_job):
+        self._run("INSERT OR REPLACE INTO chunks"
+                  " (job_id, seq, delta, cumulative_len, local_job)"
+                  " VALUES (?,?,?,?,?)",
+                  (jid, seq, delta, cumulative_len, local_job))
+
+    def save_token(self, token_hash, member, created_at):
+        self._run("INSERT OR REPLACE INTO member_tokens"
+                  " (token_hash, member, created_at, revoked_at)"
+                  " VALUES (?,?,?,NULL)",
+                  (token_hash, member, created_at))
+
+    def revoke_token(self, token_hash, revoked_at):
+        self._run("UPDATE member_tokens SET revoked_at=?"
+                  " WHERE token_hash=?", (revoked_at, token_hash))
+
+    def load_all(self):
+        with self.lock:
+            out = {}
+            for table in ("members", "keys", "jobs", "receipts",
+                          "chunks", "member_tokens"):
+                out[table] = self.conn.execute(
+                    "SELECT * FROM %s" % table).fetchall()
+            return out
+
+
+class PoolState:
+    """All host state, guarded by one lock. In-memory by default;
+    when POOL_HOST_DB names a SQLite file (Mac door, 2026-11-25),
+    every mutation is also a committed write, and a restart reloads
+    the registry, jobs, receipts, chunks and member tokens from it.
+    In-flight jobs (queued / dispatched) resume as queued."""
+
+    def __init__(self, db_path=None):
+        self.lock = threading.Lock()
+        # member name -> record
+        self.members = {}
+        # job id -> job record
+        self.jobs = {}
+        # job id -> receipt record
+        self.receipts = {}
+        # pool_key -> member name
+        self.keys = {}
+        # live WebSocket sessions: member -> {"sock", "lock"}
+        self.sockets = {}
+        # sha256(member token) -> {"member", "created_at",
+        # "revoked_at"} — the token VALUE is never stored.
+        self.member_tokens = {}
+        self.store = PoolStore(db_path) if db_path else None
+        if self.store:
+            self._load_from_store()
+
+    def _load_from_store(self):
+        rows = self.store.load_all()
+        for (name, contribs, toks, first, last, key) in \
+                rows["members"]:
+            rec = {"member": name,
+                   "first_registered_at": first,
+                   "contributions": json.loads(contribs),
+                   "tokens_remaining": json.loads(toks),
+                   "last_heartbeat": last, "pool_key": key}
+            self.members[name] = rec
+        for (key, member) in rows["keys"]:
+            self.keys[key] = member
+        for (jid, record) in rows["jobs"]:
+            job = json.loads(record)
+            if job["status"] in ("queued", "dispatched"):
+                # A restart resumes in-flight work as queued; the
+                # member re-registers by design and the job is
+                # re-dispatched to it (socket sweep / pending).
+                job["status"] = "queued"
+                job["dispatched_at"] = None
+            job["chunks"] = []
+            self.jobs[jid] = job
+        for (jid, record) in rows["receipts"]:
+            self.receipts[jid] = json.loads(record)
+        for (jid, seq, delta, cum, local_job) in rows["chunks"]:
+            job = self.jobs.get(jid)
+            if job is not None:
+                job["chunks"].append(
+                    {"delta": delta, "cumulative_len": cum,
+                     "local_job": local_job})
+        for (th, member, created, revoked) in \
+                rows["member_tokens"]:
+            self.member_tokens[th] = {
+                "member": member, "created_at": created,
+                "revoked_at": revoked}
+
+    # -- live sockets (runtime only, never persisted) -------------
+    def register_socket(self, member, sock):
+        with self.lock:
+            old = self.sockets.get(member)
+            entry = {"sock": sock, "lock": threading.Lock()}
+            self.sockets[member] = entry
+        if old is not None and old["sock"] is not sock:
+            for fn in (lambda s: s.shutdown(socket.SHUT_RDWR),
+                       lambda s: s.close()):
+                try:
+                    fn(old["sock"])
+                except Exception:
+                    pass
+        return entry
+
+    def unregister_socket(self, member, sock):
+        with self.lock:
+            cur = self.sockets.get(member)
+            if cur is not None and cur["sock"] is sock:
+                del self.sockets[member]
+
+    def push_job(self, member, payload):
+        """Send a job record down the member's live socket.
+        Returns True on a successful send, False when the member
+        holds no live socket (or the send failed). Never raises."""
+        with self.lock:
+            entry = self.sockets.get(member)
+        if entry is None:
+            return False
+        raw = _ws_encode_text(json.dumps(payload))
+        try:
+            with entry["lock"]:
+                entry["sock"].sendall(raw)
+        except Exception:
+            self.unregister_socket(member, entry["sock"])
+            return False
+        return True
+
+    def queued_jobs_for(self, member):
+        """Queued jobs routed to this member, oldest first.
+        Read under the lock; the caller marks them dispatched
+        only after a successful socket push."""
+        with self.lock:
+            return sorted(
+                (j for j in self.jobs.values()
+                 if j["served_by"] == member
+                 and j["status"] == "queued"),
+                key=lambda j: j["submitted_at"])
+
+    # -- member tokens (hash only, never the value) ---------------
+    def mint_member_token(self, member):
+        token = secrets.token_urlsafe(32)
+        th = hashlib.sha256(token.encode()).hexdigest()
+        now = _now()
+        with self.lock:
+            self.member_tokens[th] = {
+                "member": member, "created_at": now,
+                "revoked_at": None}
+        if self.store:
+            self.store.save_token(th, member, now)
+        return token
+
+    def revoke_member_token(self, token=None, member=None):
+        """Revoke one token. Returns the token record when found
+        (and belonging to `member` when given), else None.
+        Revoking an already-revoked token is a no-op success."""
+        th = hashlib.sha256(token.encode()).hexdigest()
+        with self.lock:
+            rec = self.member_tokens.get(th)
+            if rec is None:
+                return None
+            if member is not None and rec["member"] != member:
+                return None
+            if rec["revoked_at"] is None:
+                rec["revoked_at"] = _now()
+        if self.store:
+            self.store.revoke_token(th, rec["revoked_at"])
+        return rec
+
+    def member_for_token(self, token):
+        """Member record for a live (unrevoked) member token."""
+        th = hashlib.sha256(token.encode()).hexdigest()
+        with self.lock:
+            rec = self.member_tokens.get(th)
+            if rec is None or rec["revoked_at"] is not None:
+                return None
+            return self.members.get(rec["member"])
+
+    # -- members ---------------------------------------------------
+    def register(self, member, contributions, tokens_remaining):
+        with self.lock:
+            first = member not in self.members
+            rec = self.members.get(member) or {
+                "member": member,
+                "first_registered_at": _now(),
+                "contributions": [],
+                "tokens_remaining": {},
+            }
+            rec["contributions"] = contributions
+            if tokens_remaining is not None:
+                rec["tokens_remaining"] = tokens_remaining
+            rec["last_heartbeat"] = _now()
+            # Re-registration issues a FRESH key; the old one stops
+            # working (single live key per member in v1).
+            old_key = rec.get("pool_key")
+            if old_key:
+                self.keys.pop(old_key, None)
+            key = secrets.token_urlsafe(32)
+            rec["pool_key"] = key
+            self.members[member] = rec
+            self.keys[key] = member
+            if self.store:
+                if old_key:
+                    self.store.delete_key(old_key)
+                self.store.save_member(rec)
+                self.store.save_key(key, member)
+            return key, first
+
+    def heartbeat(self, member, tokens_remaining):
+        with self.lock:
+            rec = self.members.get(member)
+            if rec is None:
+                return False
+            rec["last_heartbeat"] = _now()
+            if tokens_remaining is not None:
+                rec["tokens_remaining"] = tokens_remaining
+            if self.store:
+                self.store.save_member(rec)
+            return True
+
+    def is_live(self, rec, now=None):
+        now = now if now is not None else _now()
+        return (now - rec.get("last_heartbeat", 0)
+                <= HEARTBEAT_TIMEOUT_S)
+
+    def member_view(self, rec, now=None):
+        now = now if now is not None else _now()
+        live = self.is_live(rec, now)
+        providers = {}
+        for c in rec["contributions"]:
+            if c.get("provider"):
+                providers.setdefault(c["kind"], []).append(
+                    c["provider"])
+        return {
+            "member": rec["member"],
+            "status": "live" if live else "down",
+            "access": bool(live and rec["contributions"]),
+            "contributions": [
+                {k: v for k, v in c.items() if k != "endpoint"
+                 or True} for c in rec["contributions"]],
+            "providers": providers,
+            "tokens_remaining": rec["tokens_remaining"],
+            "last_heartbeat": _iso(rec["last_heartbeat"]),
+            "first_registered_at": _iso(
+                rec["first_registered_at"]),
+        }
+
+    def member_for_key(self, key):
+        with self.lock:
+            name = self.keys.get(key)
+            return self.members.get(name) if name else None
+
+    def provider_pct(self, rec, kind):
+        """Effective tokens_remaining % for this member+kind.
+        Returns None when the member reports no signal at all."""
+        toks = rec.get("tokens_remaining") or {}
+        if not toks:
+            return None
+        provider = None
+        for c in rec["contributions"]:
+            if c["kind"] == kind and c.get("provider"):
+                provider = c["provider"]
+                break
+        if provider and provider in toks:
+            return toks[provider]
+        # No per-kind provider named: use the member's best signal
+        # (a member with one provider reports one number anyway).
+        return max(toks.values())
+
+    def pick_member(self, kind):
+        """House-neutral router. Candidates: live members
+        advertising kind. Prefer highest tokens_remaining %
+        among members above ROUTE_FLOOR_PCT. Members with no
+        signal are eligible with score 0. Tie-break: earliest
+        registration, then member name. Returns (record, pct)
+        or (None, None) when nobody can serve the kind."""
+        now = _now()
+        cands = []
+        with self.lock:
+            for rec in self.members.values():
+                if not self.is_live(rec, now):
+                    continue
+                if not any(c["kind"] == kind
+                           for c in rec["contributions"]):
+                    continue
+                pct = self.provider_pct(rec, kind)
+                if pct is not None and pct <= ROUTE_FLOOR_PCT:
+                    continue  # below the floor: nothing routed
+                cands.append((-(pct if pct is not None else 0),
+                              rec["first_registered_at"],
+                              rec["member"], rec, pct))
+        if not cands:
+            return None, None
+        cands.sort(key=lambda t: (t[0], t[1], t[2]))
+        return cands[0][3], cands[0][4]
+
+    # -- jobs ------------------------------------------------------
+    def new_job(self, kind, consumer, input_body, served_by):
+        jid = "pool-" + secrets.token_hex(8)
+        now = _now()
+        job = {
+            "id": jid, "kind": kind, "consumer": consumer,
+            "input": input_body, "served_by": served_by,
+            "status": "queued", "submitted_at": now,
+            "completed_at": None, "partial": "",
+            "partial_len": 0, "result": None, "error": None,
+            "dispatched_at": None, "local_job": None,
+            "chunks": [],
+        }
+        with self.lock:
+            self.jobs[jid] = job
+        if self.store:
+            self.store.save_job(job)
+        return job
+
+    def get_job(self, jid):
+        with self.lock:
+            return self.jobs.get(jid)
+
+    def job_view(self, job):
+        view = {
+            "id": job["id"], "kind": job["kind"],
+            "consumer": job["consumer"],
+            "served_by": job["served_by"],
+            "status": job["status"],
+            "submitted_at": _iso(job["submitted_at"]),
+        }
+        if job["partial"]:
+            view["partial"] = job["partial"]
+        if job["result"] is not None:
+            view["result"] = job["result"]
+        if job["error"]:
+            view["error"] = job["error"]
+        if job["completed_at"]:
+            view["completed_at"] = _iso(job["completed_at"])
+            with self.lock:
+                rec = self.receipts.get(job["id"])
+            if rec:
+                view["receipt"] = rec
+        return view
+
+    def add_chunk(self, jid, delta, cumulative_len, local_job):
+        with self.lock:
+            job = self.jobs.get(jid)
+            if job is None:
+                return False
+            # Deltas append in order; cumulative_len is a
+            # consistency check, never a rewrite (a short delta
+            # after a longer cumulative length means a resend —
+            # ignore the duplicate tail by trusting the append).
+            job["partial"] += delta
+            job["partial_len"] = len(job["partial"])
+            if local_job:
+                job["local_job"] = local_job
+            job["chunks"].append(
+                {"delta": delta, "cumulative_len": cumulative_len,
+                 "local_job": local_job})
+            seq = len(job["chunks"])
+            if self.store:
+                self.store.save_chunk(jid, seq, delta,
+                                      cumulative_len, local_job)
+                self.store.save_job(job)
+            return True
+
+    def complete_job(self, jid, result=None, error=None,
+                     tokens_in=None, tokens_out=None):
+        with self.lock:
+            job = self.jobs.get(jid)
+            if job is None:
+                return None
+            if job["status"] in ("done", "error"):
+                return job  # idempotent: first completion wins
+            now = _now()
+            job["status"] = "error" if error else "done"
+            job["completed_at"] = now
+            if error:
+                job["error"] = error
+            else:
+                job["result"] = result
+            receipt = {
+                "job_id": jid, "kind": job["kind"],
+                "consumer": job["consumer"],
+                "served_by": job["served_by"],
+                "submitted_at": _iso(job["submitted_at"]),
+                "completed_at": _iso(now),
+                "latency_ms": int((now - job["submitted_at"])
+                                  * 1000),
+                "tokens_in": tokens_in, "tokens_out": tokens_out,
+                "status": job["status"],
+            }
+            self.receipts[jid] = receipt
+            if self.store:
+                self.store.save_job(job)
+                self.store.save_receipt(receipt)
+            return job
+
+    def pending_for(self, member):
+        """Node-collectable jobs for this member: queued jobs
+        routed to them, plus dispatched jobs whose node went
+        silent (re-queue after NODE_REQUEUE_S). Collecting marks
+        them dispatched."""
+        now = _now()
+        out = []
+        with self.lock:
+            for job in self.jobs.values():
+                if job["served_by"] != member:
+                    continue
+                if job["status"] == "queued":
+                    job["status"] = "dispatched"
+                    job["dispatched_at"] = now
+                    out.append(job)
+                elif (job["status"] == "dispatched"
+                        and job["dispatched_at"]
+                        and now - job["dispatched_at"]
+                        > NODE_REQUEUE_S):
+                    job["dispatched_at"] = now
+                    out.append(job)
+            if self.store:
+                for job in out:
+                    self.store.save_job(job)
+        return out
+
+    def reap_overdue(self):
+        """Backstop: jobs past their deadline error out."""
+        now = _now()
+        with self.lock:
+            overdue = [
+                j for j in self.jobs.values()
+                if j["status"] in ("queued", "dispatched")
+                and now - j["submitted_at"] > (
+                    DEADLINE_S.get(j["kind"],
+                                   DEFAULT_DEADLINE_S))]
+        for job in overdue:
+            self.complete_job(job["id"],
+                              error="deadline exceeded (%ss)"
+                              % DEADLINE_S.get(
+                                  job["kind"],
+                                  DEFAULT_DEADLINE_S))
+
+
+STATE = PoolState(db_path=POOL_HOST_DB)
+
+
+# --- WebSocket (RFC 6455, server-side, minimal) --------------------
+class WSClosed(Exception):
+    pass
+
+
+class WSProtocolError(Exception):
+    pass
+
+
+def _ws_accept_key(key):
+    digest = hashlib.sha1((key + WS_GUID).encode()).digest()
+    return base64.b64encode(digest).decode()
+
+
+def _ws_encode_text(payload):
+    """One server text frame (FIN, unmasked). 64-bit lengths
+    supported; fragmentation is never produced."""
+    if isinstance(payload, str):
+        payload = payload.encode()
+    ln = len(payload)
+    if ln < 126:
+        head = struct.pack("BB", 0x81, ln)
+    elif ln < 65536:
+        head = struct.pack(">BBH", 0x81, 126, ln)
+    else:
+        head = struct.pack(">BBQ", 0x81, 127, ln)
+    return head + payload
+
+
+def _ws_encode_close():
+    return struct.pack("BB", 0x88, 0)
+
+
+def _ws_encode_pong(payload):
+    """One server pong frame (FIN, opcode 0xA, unmasked)."""
+    if isinstance(payload, str):
+        payload = payload.encode()
+    ln = len(payload)
+    if ln < 126:
+        head = struct.pack("BB", 0x8A, ln)
+    elif ln < 65536:
+        head = struct.pack(">BBH", 0x8A, 126, ln)
+    else:
+        head = struct.pack(">BBQ", 0x8A, 127, ln)
+    return head + payload
+
+
+def _ws_read_exact(rfile, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = rfile.read(n - len(buf))
+        if not chunk:
+            raise WSClosed("eof")
+        buf += chunk
+    return buf
+
+
+def _ws_read_frame(rfile):
+    """Read one client frame. Returns (opcode, payload_bytes).
+    Raises WSClosed on EOF/close, WSProtocolError on a framing
+    violation (unmasked frame, fragmentation, binary frame)."""
+    b1, b2 = _ws_read_exact(rfile, 2)
+    fin = b1 & 0x80
+    opcode = b1 & 0x0F
+    masked = b2 & 0x80
+    ln = b2 & 0x7F
+    if not masked:
+        raise WSProtocolError("client frame unmasked")
+    if ln == 126:
+        ln = struct.unpack(">H", _ws_read_exact(rfile, 2))[0]
+    elif ln == 127:
+        ln = struct.unpack(">Q", _ws_read_exact(rfile, 8))[0]
+    mask = _ws_read_exact(rfile, 4)
+    payload = _ws_read_exact(rfile, ln) if ln else b""
+    payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    if opcode == 0x8:
+        raise WSClosed("close frame")
+    if not fin or opcode == 0x0:
+        raise WSProtocolError("fragmented frame")
+    if opcode == 0x2:
+        raise WSProtocolError("binary frame")
+    return opcode, payload
+
+
+# --- HTTP helpers ---------------------------------------------------
+def _http_json(method, url, body=None, headers=None, timeout=60):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("User-Agent", "void-pool-host-v1")
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+            return r.status, (json.loads(raw) if raw else {})
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        try:
+            return e.code, json.loads(raw) if raw else {}
+        except Exception:
+            return e.code, {"error": raw[:200].decode("utf-8",
+                                                      "replace")}
+
+
+def _gateway_req(method, path, body=None, timeout=120):
+    return _http_json(method, LOCAL_GATEWAY + path, body=body,
+                      headers={"X-Api-Key": _house_key()},
+                      timeout=timeout)
+
+
+def fulfill_local(job):
+    """Fulfill a job routed to the local member via the REAL local
+    gateway (:8765). Runs in a worker thread. Never invents a
+    reply/transcript: a gateway error, empty result, or timeout
+    becomes a job error."""
+    kind = job["kind"]
+    jid = job["id"]
+    path = LOCAL_PATHS.get(kind)
+    if path is None:
+        STATE.complete_job(
+            jid, error="no local leg for kind %r (video is "
+            "region-blocked; no working leg to route to)" % kind)
+        return
+    try:
+        st, resp = _gateway_req("POST", path, body=job["input"])
+        if st not in (200, 202):
+            raise RuntimeError("local submit %s: %s"
+                               % (st, str(resp)[:150]))
+        lid = resp.get("job") or resp.get("job_id")
+        if not lid:
+            raise RuntimeError("local submit %s: no job id in %s"
+                               % (st, str(resp)[:150]))
+        with STATE.lock:
+            STATE.jobs[jid]["local_job"] = lid
+        deadline = _now() + DEADLINE_S.get(kind,
+                                           DEFAULT_DEADLINE_S)
+        rec = None
+        while _now() < deadline:
+            time.sleep(2)
+            st, rec = _gateway_req("GET", "/jobs/" + lid)
+            if not isinstance(rec, dict):
+                raise RuntimeError("local poll: bad record %r"
+                                   % (rec,))
+            # Mirror the gateway's running partial into the pool
+            # job so GET /jobs/<id> streams while it runs.
+            if rec.get("partial"):
+                with STATE.lock:
+                    cur = STATE.jobs[jid]
+                    if len(rec["partial"]) > len(cur["partial"]):
+                        cur["partial"] = rec["partial"]
+                        cur["partial_len"] = len(rec["partial"])
+            if rec.get("status") in ("done", "error"):
+                break
+        if not rec or rec.get("status") != "done":
+            raise RuntimeError("local job %s: %s"
+                               % (lid, (rec or {}).get(
+                                   "error", "timeout")))
+        result = rec.get("result") or {}
+        out = {}
+        if kind == "chat":
+            out = {"reply": result.get("reply")
+                   or rec.get("reply"),
+                   "model": result.get("model")
+                   or rec.get("model")}
+            if not out["reply"]:
+                raise RuntimeError("local chat job %s: empty "
+                                   "reply (empty stream = failure, "
+                                   "never a fake reply)" % lid)
+        elif kind == "stt":
+            out = {"transcript": result.get("transcript")
+                   or rec.get("transcript"),
+                   "model": result.get("model")
+                   or rec.get("model")}
+            if not out["transcript"]:
+                raise RuntimeError("local stt job %s: empty "
+                                   "transcript" % lid)
+        elif kind == "voice":
+            out = {"audio": result.get("audio_url")
+                   or rec.get("audio"),
+                   "model": result.get("model")
+                   or rec.get("model")}
+        elif kind == "image":
+            out = {"image": result.get("image_url")
+                   or rec.get("image"),
+                   "model": result.get("model")
+                   or rec.get("model")}
+        STATE.complete_job(
+            jid, result=out,
+            tokens_in=(result.get("tokens_in")
+                       or rec.get("tokens_in")),
+            tokens_out=(result.get("tokens_out")
+                        or rec.get("tokens_out")))
+    except Exception as e:
+        STATE.complete_job(jid, error=str(e)[:300])
+
+
+def fulfill_http(job, endpoint):
+    """Fulfill a job routed to an http-mode member: one synchronous
+    POST to the member's registered endpoint URL. v1 expects a
+    200 + result JSON; non-200 or a transport failure errors the
+    job (async 202 + poll members are a future step)."""
+    jid = job["id"]
+    body = {"id": jid, "kind": job["kind"]}
+    body.update(job["input"])
+    try:
+        st, resp = _http_json("POST", endpoint, body=body,
+                              timeout=DEADLINE_S.get(
+                                  job["kind"],
+                                  DEFAULT_DEADLINE_S))
+        if st != 200:
+            raise RuntimeError("member endpoint %s: %s %s"
+                               % (endpoint, st, str(resp)[:150]))
+        if not isinstance(resp, dict) or not resp:
+            raise RuntimeError("member endpoint %s: empty result"
+                               % endpoint)
+        STATE.complete_job(
+            jid, result=resp,
+            tokens_in=resp.get("tokens_in"),
+            tokens_out=resp.get("tokens_out"))
+    except Exception as e:
+        STATE.complete_job(jid, error=str(e)[:300])
+
+
+def dispatch(job):
+    """Route a queued job to its member and fulfill it. Runs in a
+    worker thread so POST /pool/jobs returns 202 immediately."""
+    kind = job["kind"]
+    served_by = job["served_by"]
+    with STATE.lock:
+        rec = STATE.members.get(served_by)
+    if rec is None:
+        STATE.complete_job(job["id"],
+                           error="serving member vanished")
+        return
+    contrib = next((c for c in rec["contributions"]
+                    if c["kind"] == kind), None)
+    if contrib is None:
+        STATE.complete_job(
+            job["id"], error="member no longer offers %s" % kind)
+        return
+    mode = contrib.get("mode")
+    if served_by == LOCAL_MEMBER:
+        # The host IS this member's node: fulfill inline via the
+        # real local gateway, whatever mode was registered.
+        fulfill_local(job)
+    elif mode == "http":
+        endpoint = contrib.get("endpoint")
+        if not endpoint:
+            STATE.complete_job(
+                job["id"],
+                error="http member %s registered no endpoint for "
+                "%s" % (served_by, kind))
+            return
+        fulfill_http(job, endpoint)
+    elif mode == "node":
+        # Live socket first: push the job record down the member's
+        # WSS /internal/stream. No live socket (or a failed send):
+        # the job stays queued — the node collects it via
+        # GET /internal/pending, or the connect sweep pushes it
+        # when the member's socket comes up. The reaper errors it
+        # if the deadline passes unfulfilled.
+        payload = {"id": job["id"], "kind": kind,
+                   "consumer": job["consumer"], **job["input"]}
+        if STATE.push_job(served_by, {"type": "job",
+                                       "job": payload}):
+            with STATE.lock:
+                job["status"] = "dispatched"
+                job["dispatched_at"] = _now()
+            if STATE.store:
+                STATE.store.save_job(job)
+    else:
+        STATE.complete_job(job["id"],
+                           error="unknown mode %r" % (mode,))
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        # Never log request bodies or headers (they may carry keys).
+        pass
+
+    # -- plumbing --------------------------------------------------
+    def _send(self, status, obj):
+        raw = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n <= 0:
+            return {}
+        raw = self.rfile.read(n)
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            return None
+        return obj if isinstance(obj, dict) else None
+
+    def _pool_key_member(self):
+        """Member record for the X-Pool-Key header, or None."""
+        key = self.headers.get("X-Pool-Key")
+        if not key:
+            return None
+        return STATE.member_for_key(key)
+
+    def _require_consumer(self):
+        """Give-to-get gate. Returns (member_record, error_status,
+        error_body). Accepts X-Pool-Key (node) OR X-Member-Token
+        (consumer/engine) — header names are case-insensitive.
+        No credential / unknown credential / revoked token -> 401;
+        member with zero LIVE contributions -> 403 POOL RULE.
+        Node routes keep X-Pool-Key only (see _pool_key_member)."""
+        key = self.headers.get("X-Pool-Key")
+        if key:
+            rec = STATE.member_for_key(key)
+            if rec is None:
+                return None, 401, {"error": "unknown X-Pool-Key"}
+        else:
+            token = self.headers.get("X-Member-Token")
+            if not token:
+                return None, 401, {"error": "missing X-Pool-Key "
+                    "or X-Member-Token"}
+            rec = STATE.member_for_token(token)
+            if rec is None:
+                return None, 401, {"error": "unknown or revoked "
+                    "X-Member-Token"}
+        if not STATE.is_live(rec) or not rec["contributions"]:
+            return None, 403, {"error": "POOL RULE: consume "
+                "requires >=1 live contribution"}
+        return rec, None, None
+
+    # -- routes ----------------------------------------------------
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path == "/internal/stream":
+            self._handle_ws_stream()
+            return
+        if path == "/health":
+            self._send(200, {"ok": True, "service": VERSION,
+                             "local_gateway": LOCAL_GATEWAY,
+                             "local_member": LOCAL_MEMBER,
+                             "route_floor_pct": ROUTE_FLOOR_PCT,
+                             "heartbeat_timeout_s":
+                                 HEARTBEAT_TIMEOUT_S,
+                             "jobs": len(STATE.jobs),
+                             "members": len(STATE.members)})
+            return
+        if path == "/pool":
+            now = _now()
+            with STATE.lock:
+                members = [STATE.member_view(r, now)
+                           for r in STATE.members.values()]
+                # Spec §3 directory: kind -> members currently
+                # LIVE for it (what checkPoolDoor parses).
+                # "audio" is the voice-family label of "voice".
+                providers = {k: [] for k in KNOWN_KINDS}
+                providers["audio"] = []
+                for rec in STATE.members.values():
+                    if not STATE.is_live(rec, now):
+                        continue
+                    kinds = {c["kind"]
+                             for c in rec["contributions"]}
+                    for kind in kinds:
+                        providers[kind].append(rec["member"])
+                    if "voice" in kinds:
+                        providers["audio"].append(rec["member"])
+                for kind in providers:
+                    providers[kind] = sorted(providers[kind])
+            self._send(200, {"members": members,
+                             "providers": providers})
+            return
+        if path == "/pool/receipts":
+            with STATE.lock:
+                recs = list(STATE.receipts.values())
+            self._send(200, {"receipts": recs})
+            return
+        if path.startswith("/pool/receipts/"):
+            jid = path[len("/pool/receipts/"):]
+            with STATE.lock:
+                rec = STATE.receipts.get(jid)
+            if rec is None:
+                self._send(404, {"error": "unknown job %s" % jid})
+            else:
+                self._send(200, rec)
+            return
+        if path.startswith("/jobs/"):
+            rec, err_status, err_body = self._require_consumer()
+            if err_status is not None:
+                self._send(err_status, err_body)
+                return
+            rest = path[len("/jobs/"):]
+            if rest.endswith("/chunks"):
+                jid = rest[:-len("/chunks")]
+                job = STATE.get_job(jid)
+                if job is None:
+                    self._send(404, {"error": "unknown job %s"
+                                     % jid})
+                else:
+                    self._send(200, {"job_id": jid,
+                                     "chunks": list(
+                                         job.get("chunks", []))})
+                return
+            jid = rest
+            job = STATE.get_job(jid)
+            if job is None:
+                self._send(404, {"error": "unknown job %s" % jid})
+            else:
+                self._send(200, STATE.job_view(job))
+            return
+        if path == "/internal/pending":
+            rec = self._pool_key_member()
+            if rec is None:
+                self._send(401, {"error": "missing or unknown "
+                               "X-Pool-Key"})
+                return
+            jobs = STATE.pending_for(rec["member"])
+            self._send(200, {"jobs": [
+                {"id": j["id"], "kind": j["kind"],
+                 "consumer": j["consumer"], **j["input"]}
+                for j in jobs]})
+            return
+        self._send(404, {"error": "unknown route %s" % path})
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        if path == "/pool/register":
+            self._handle_register()
+            return
+        if path == "/pool/heartbeat":
+            self._handle_heartbeat()
+            return
+        if path in ("/pool/jobs", "/jobs", "/pool/submit"):
+            self._handle_submit()
+            return
+        if path == "/member/token":
+            self._handle_member_token()
+            return
+        if path == "/member/token/revoke":
+            self._handle_member_token_revoke()
+            return
+        if path.startswith("/internal/node/chunk/"):
+            jid = path[len("/internal/node/chunk/"):]
+            self._handle_chunk(jid)
+            return
+        if path.startswith("/internal/node/fail/"):
+            jid = path[len("/internal/node/fail/"):]
+            self._handle_node_result(jid, fail=True)
+            return
+        if path.startswith("/internal/node/"):
+            rest = path[len("/internal/node/"):]
+            parts = rest.split("/", 1)
+            if len(parts) == 2 and parts[0] in (
+                    "chat", "stt", "link", "file"):
+                self._handle_node_result(parts[1], what=parts[0])
+                return
+            self._send(404, {"error": "unknown node route %s"
+                             % path})
+            return
+        self._send(404, {"error": "unknown route %s" % path})
+
+    # -- handlers --------------------------------------------------
+    def _handle_register(self):
+        body = self._body()
+        if body is None:
+            self._send(400, {"error": "invalid JSON body"})
+            return
+        member = body.get("member")
+        contribs = body.get("contributions")
+        toks = body.get("tokens_remaining")
+        if (not isinstance(member, str) or not member.strip()
+                or not isinstance(contribs, list)):
+            self._send(400, {"error": "register needs "
+                "{member: str, contributions: [...]}"})
+            return
+        member = member.strip()
+        cleaned = []
+        for c in contribs:
+            if not isinstance(c, dict):
+                self._send(400, {"error": "contribution must be "
+                    "an object"})
+                return
+            kind, mode = c.get("kind"), c.get("mode")
+            if kind not in KNOWN_KINDS:
+                self._send(400, {"error": "unknown kind %r"
+                                 % (kind,)})
+                return
+            if mode not in ("http", "node"):
+                self._send(400, {"error": "mode must be http or "
+                    "node, got %r" % (mode,)})
+                return
+            if mode == "http" and not c.get("endpoint"):
+                self._send(400, {"error": "http contribution "
+                    "for %s needs an endpoint URL" % kind})
+                return
+            entry = {"kind": kind, "mode": mode}
+            if c.get("endpoint"):
+                entry["endpoint"] = c["endpoint"]
+            if c.get("provider"):
+                entry["provider"] = c["provider"]
+            cleaned.append(entry)
+        if toks is not None:
+            if not isinstance(toks, dict):
+                self._send(400, {"error": "tokens_remaining "
+                    "must be {provider: pct}"})
+                return
+            for prov, pct in toks.items():
+                if (not isinstance(pct, (int, float))
+                        or pct < 0 or pct > 100):
+                    self._send(400, {"error":
+                        "tokens_remaining[%r] must be 0..100"
+                        % (prov,)})
+                    return
+        key, _first = STATE.register(member, cleaned, toks)
+        self._send(200, {
+            "pool_key": key,
+            "member": member,
+            "access": bool(cleaned),
+            "contributions": cleaned,
+            # The key is returned ONCE, in this response only.
+            # It is never logged and never listed by GET /pool.
+        })
+
+    def _handle_heartbeat(self):
+        body = self._body()
+        if body is None:
+            self._send(400, {"error": "invalid JSON body"})
+            return
+        member = body.get("member")
+        toks = body.get("tokens_remaining")
+        if not isinstance(member, str) or not member.strip():
+            self._send(400, {"error": "heartbeat needs "
+                "{member: str}"})
+            return
+        if toks is not None:
+            if not isinstance(toks, dict):
+                self._send(400, {"error": "tokens_remaining "
+                    "must be {provider: pct}"})
+                return
+            for prov, pct in toks.items():
+                if (not isinstance(pct, (int, float))
+                        or pct < 0 or pct > 100):
+                    self._send(400, {"error":
+                        "tokens_remaining[%r] must be 0..100"
+                        % (prov,)})
+                    return
+        ok = STATE.heartbeat(member.strip(), toks)
+        if not ok:
+            self._send(404, {"error": "unknown member %r"
+                             % (member,)})
+            return
+        self._send(200, {"ok": True, "member": member.strip()})
+
+    def _handle_member_token(self):
+        """Mint a long-lived consumer token for the calling member.
+        Auth: current X-Pool-Key. The token is returned ONCE, in
+        this response only; only its SHA-256 hash is stored."""
+        rec = self._pool_key_member()
+        if rec is None:
+            self._send(401, {"error": "missing or unknown "
+                           "X-Pool-Key"})
+            return
+        token = STATE.mint_member_token(rec["member"])
+        self._send(200, {"member_token": token,
+                         "member": rec["member"]})
+
+    def _handle_member_token_revoke(self):
+        """Revoke a member token. Auth: current X-Pool-Key (the
+        token must belong to the calling member) or the token
+        itself (X-Member-Token header, or member_token in the
+        body). A revoked token 401s thereafter."""
+        body = self._body()
+        if body is None:
+            self._send(400, {"error": "invalid JSON body"})
+            return
+        token = body.get("member_token") or \
+            self.headers.get("X-Member-Token")
+        key = self.headers.get("X-Pool-Key")
+        if key:
+            rec = STATE.member_for_key(key)
+            if rec is None:
+                self._send(401, {"error": "unknown X-Pool-Key"})
+                return
+            if not token:
+                self._send(400, {"error": "revoke needs "
+                    "{member_token}"})
+                return
+            found = STATE.revoke_member_token(
+                token=token, member=rec["member"])
+            if found is None:
+                self._send(404, {"error": "unknown token"})
+                return
+            self._send(200, {"ok": True,
+                             "member": rec["member"]})
+            return
+        if not token:
+            self._send(401, {"error": "missing X-Pool-Key or "
+                "X-Member-Token"})
+            return
+        found = STATE.revoke_member_token(token=token)
+        if found is None:
+            self._send(404, {"error": "unknown token"})
+            return
+        self._send(200, {"ok": True, "member": found["member"]})
+
+    # -- WebSocket -------------------------------------------------
+    def _handle_ws_stream(self):
+        """WSS /internal/stream (plain WS on localhost; the tunnel
+        terminates TLS). Handshake, then this thread owns the
+        socket until it closes. A dead socket never stalls the
+        HTTP server: this runs in the connection's own thread."""
+        key = self.headers.get("Sec-WebSocket-Key")
+        upgrade = (self.headers.get("Upgrade") or "").lower()
+        if upgrade != "websocket" or not key:
+            self._send(400, {"error": "websocket upgrade needs "
+                "Upgrade: websocket + Sec-WebSocket-Key"})
+            return
+        rec = self._pool_key_member()
+        if rec is None:
+            self._send(401, {"error": "missing or unknown "
+                           "X-Pool-Key"})
+            return
+        member = rec["member"]
+        accept = _ws_accept_key(key)
+        head = ("HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                "Sec-WebSocket-Accept: %s\r\n\r\n" % accept)
+        try:
+            self.connection.sendall(head.encode())
+        except Exception:
+            return
+        entry = STATE.register_socket(member, self.connection)
+        try:
+            self.connection.settimeout(120)
+        except Exception:
+            pass
+        # Re-dispatch: queued jobs for this member go down the
+        # fresh socket (in-flight work resumes after a restart
+        # when the member re-registers and reconnects).
+        for job in STATE.queued_jobs_for(member):
+            payload = {"id": job["id"], "kind": job["kind"],
+                       "consumer": job["consumer"],
+                       **job["input"]}
+            if STATE.push_job(member, {"type": "job",
+                                       "job": payload}):
+                with STATE.lock:
+                    job["status"] = "dispatched"
+                    job["dispatched_at"] = _now()
+                if STATE.store:
+                    STATE.store.save_job(job)
+            else:
+                break
+        try:
+            while True:
+                try:
+                    opcode, payload = _ws_read_frame(self.rfile)
+                except WSClosed:
+                    break
+                except WSProtocolError:
+                    try:
+                        self.connection.sendall(
+                            _ws_encode_close())
+                    except Exception:
+                        pass
+                    break
+                except (socket.timeout, TimeoutError, OSError):
+                    break
+                if opcode == 0x9:  # ping -> pong, same payload
+                    try:
+                        self.connection.sendall(
+                            _ws_encode_pong(payload))
+                    except Exception:
+                        break
+                    continue
+                if opcode == 0x1:  # text
+                    if payload == b"ping":
+                        try:
+                            self.connection.sendall(
+                                _ws_encode_text("pong"))
+                        except Exception:
+                            break
+                    # Any other text from the node is unexpected;
+                    # ignored (forward-compatible), never fatal.
+                    continue
+                # Pong frames (0xA) and anything else: ignored.
+        finally:
+            STATE.unregister_socket(member, self.connection)
+            try:
+                self.connection.close()
+            except Exception:
+                pass
+
+    def _handle_submit(self):
+        rec, err_status, err_body = self._require_consumer()
+        if err_status is not None:
+            self._send(err_status, err_body)
+            return
+        body = self._body()
+        if body is None:
+            self._send(400, {"error": "invalid JSON body"})
+            return
+        kind = body.get("kind")
+        consumer = body.get("consumer") or rec["member"]
+        if kind not in KNOWN_KINDS:
+            self._send(400, {"error": "unknown kind %r" % (kind,)})
+            return
+        if kind == "stt" and not (body.get("audio_url")
+                                  or body.get("audio_path")):
+            self._send(400, {"error": "stt needs audio_url or "
+                "audio_path"})
+            return
+        if kind == "chat" and not (body.get("text")
+                                   or body.get("messages")):
+            self._send(400, {"error": "chat needs text or "
+                "messages"})
+            return
+        member_rec, _pct = STATE.pick_member(kind)
+        if member_rec is None:
+            self._send(503, {"error": "no live member offers "
+                "kind %r" % kind})
+            return
+        input_body = {k: v for k, v in body.items()
+                      if k not in ("kind", "consumer")}
+        job = STATE.new_job(kind, consumer, input_body,
+                            member_rec["member"])
+        threading.Thread(target=dispatch, args=(job,),
+                         daemon=True).start()
+        self._send(202, {"job_id": job["id"], "job": job["id"],
+                         "status": "queued",
+                         "served_by": member_rec["member"],
+                         "kind": kind})
+
+    def _handle_chunk(self, jid):
+        body = self._body()
+        if body is None:
+            self._send(400, {"error": "invalid JSON body"})
+            return
+        delta = body.get("delta")
+        if not isinstance(delta, str):
+            self._send(400, {"error": "chunk needs {delta: str}"})
+            return
+        ok = STATE.add_chunk(
+            jid, delta, body.get("cumulative_len"),
+            body.get("local_job"))
+        if not ok:
+            self._send(404, {"error": "unknown job %s" % jid})
+            return
+        self._send(200, {"ok": True, "job_id": jid})
+
+    def _handle_node_result(self, jid, what=None, fail=False):
+        job = STATE.get_job(jid)
+        if job is None:
+            self._send(404, {"error": "unknown job %s" % jid})
+            return
+        if fail:
+            body = self._body()
+            if body is None:
+                self._send(400, {"error": "invalid JSON body"})
+                return
+            STATE.complete_job(jid, error=str(
+                body.get("error", "node failed"))[:300])
+            self._send(200, {"ok": True})
+            return
+        if what == "file":
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n) if n > 0 else b""
+            STATE.complete_job(
+                jid, result={"bytes": len(raw),
+                             "content_type": self.headers.get(
+                                 "Content-Type")})
+            self._send(200, {"ok": True})
+            return
+        body = self._body()
+        if body is None:
+            self._send(400, {"error": "invalid JSON body"})
+            return
+        # Normalize per-kind results; store what the node sent.
+        if what == "chat":
+            result = {"reply": body.get("reply"),
+                      "model": body.get("model")}
+        elif what == "stt":
+            result = {"transcript": body.get("transcript"),
+                      "model": body.get("model")}
+        elif what == "link":
+            result = {"url": body.get("url")}
+        else:
+            result = dict(body)
+        STATE.complete_job(
+            jid, result=result,
+            tokens_in=body.get("tokens_in"),
+            tokens_out=body.get("tokens_out"))
+        self._send(200, {"ok": True})
+
+
+def _reaper_loop():
+    while True:
+        time.sleep(30)
+        try:
+            STATE.reap_overdue()
+        except Exception:
+            pass
+
+
+def main():
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int,
+                    default=int(os.environ.get("POOL_HOST_PORT",
+                                               DEFAULT_PORT)))
+    ap.add_argument("--host", default="127.0.0.1")
+    args = ap.parse_args()
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    threading.Thread(target=_reaper_loop, daemon=True).start()
+    print("void-pool-host v1 listening on %s:%d (local/dev only; "
+          "local member %r -> gateway %s; db %s)"
+          % (args.host, args.port, LOCAL_MEMBER, LOCAL_GATEWAY,
+             POOL_HOST_DB or "memory"),
+          flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

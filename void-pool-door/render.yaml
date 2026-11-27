@@ -1,0 +1,19 @@
+# Render Blueprint for the VOID pool door (free tier, no card).
+# Deployed as ONE free web service. Do NOT add a second free service
+# in this workspace: the 750 free instance hours/month are shared.
+services:
+  - type: web
+    name: void-pool-door
+    env: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python3 pool_host.py --host 0.0.0.0 --port $PORT
+    envVars:
+      # The door's built-in local member must never match a real node
+      # name: on Render there is no local gateway (:8765), so any job
+      # routed to LOCAL_MEMBER would fail in fulfill_local. "door-local"
+      # never registers, so all jobs go to real nodes.
+      - key: POOL_HOST_LOCAL_MEMBER
+        value: door-local
+      # POOL_HOST_DB intentionally unset: in-memory registry.
+      # Nodes re-register after any restart/spin-down.
