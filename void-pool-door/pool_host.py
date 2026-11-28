@@ -394,6 +394,30 @@ class PoolState:
             return False
         return True
 
+    def send_ws(self, member, raw):
+        """Send already-encoded bytes down a member's live socket
+        under that socket's lock. This is the ONLY send path for
+        the WS handler thread's own replies (pong, "pong", close):
+        without it those replies race push_job()'s sendall and
+        their bytes interleave mid-frame whenever a large frame's
+        send blocks on a slow path — the client then reads a
+        corrupted frame and the stream desyncs (2026-11-28 stream
+        fix; live symptom: "bad stream payload skipped" + large
+        jobs never arriving). Returns True on a successful send,
+        False when the member holds no live socket (or the send
+        failed). Never raises."""
+        with self.lock:
+            entry = self.sockets.get(member)
+        if entry is None:
+            return False
+        try:
+            with entry["lock"]:
+                entry["sock"].sendall(raw)
+        except Exception:
+            self.unregister_socket(member, entry["sock"])
+            return False
+        return True
+
     def queued_jobs_for(self, member):
         """Queued jobs routed to this member, oldest first.
         Read under the lock; the caller marks them dispatched
@@ -1374,27 +1398,28 @@ class Handler(BaseHTTPRequestHandler):
                 except WSClosed:
                     break
                 except WSProtocolError:
-                    try:
-                        self.connection.sendall(
-                            _ws_encode_close())
-                    except Exception:
-                        pass
+                    # STREAM FIX 2026-11-28: route through the
+                    # socket lock (see send_ws) — a direct sendall
+                    # here can interleave with a concurrent
+                    # push_job() frame send.
+                    STATE.send_ws(member, _ws_encode_close())
                     break
                 except (socket.timeout, TimeoutError, OSError):
                     break
                 if opcode == 0x9:  # ping -> pong, same payload
-                    try:
-                        self.connection.sendall(
-                            _ws_encode_pong(payload))
-                    except Exception:
+                    # STREAM FIX 2026-11-28: locked send (see
+                    # send_ws); an unlocked pong here interleaves
+                    # mid-frame with a concurrent large push.
+                    if not STATE.send_ws(member,
+                                         _ws_encode_pong(payload)):
                         break
                     continue
                 if opcode == 0x1:  # text
                     if payload == b"ping":
-                        try:
-                            self.connection.sendall(
-                                _ws_encode_text("pong"))
-                        except Exception:
+                        # STREAM FIX 2026-11-28: locked send (see
+                        # send_ws).
+                        if not STATE.send_ws(
+                                member, _ws_encode_text("pong")):
                             break
                     # Any other text from the node is unexpected;
                     # ignored (forward-compatible), never fatal.
