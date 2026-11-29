@@ -146,6 +146,27 @@ NODE_REQUEUE_S = 30
 # token signal exists anywhere in the pool today.
 ROUTE_FLOOR_PCT = 0
 
+# --- Dynamic router: pool-earned credit + idle-aware pick (2026-11-29)
+# Credit is POOL-EARNED by donating (founder proxy decision
+# 2026-11-29 03:16). Donated work earns credit; usage spends it.
+# Flat per-kind rates for v1 (token-scaled rates are v2, once token
+# reporting is reliable across members). A completion moves rate[kind]
+# credits from consumer to server; self-serve moves nothing.
+CREDIT_RATES = {"chat": 10, "stt": 10, "voice": 5, "image": 5,
+                "video": 20}
+# One-time grant for a member registering for the first time.
+CREDIT_BOOTSTRAP = 50
+# Ledger entries expire after 30 days (anti-hoarding / anti-free-rider
+# decay). Spend consumes oldest first (FIFO). Expiry is lazy: applied
+# whenever a balance is computed; no background sweeper in v1.
+CREDIT_EXPIRY_S = 30 * 86400
+# Max router attempts per job (first pick + fallbacks).
+CREDIT_MAX_ATTEMPTS = 3
+# A busy signal older than this is UNKNOWN (door derives in-flight
+# counts from its own job table instead). Two missed 30 s heartbeats;
+# equals Render's HEARTBEAT_TIMEOUT_S.
+BUSY_STALE_S = 90
+
 HEARTBEAT_TIMEOUT_S = float(os.environ.get(
     "POOL_HOST_HEARTBEAT_TIMEOUT_S", "300"))
 LOCAL_GATEWAY = os.environ.get("POOL_HOST_LOCAL_GATEWAY",
@@ -223,7 +244,14 @@ class PoolStore:
             "  PRIMARY KEY (job_id, seq));"
             "CREATE TABLE IF NOT EXISTS member_tokens ("
             "  token_hash TEXT PRIMARY KEY, member TEXT NOT NULL,"
-            "  created_at REAL NOT NULL, revoked_at REAL);")
+            "  created_at REAL NOT NULL, revoked_at REAL);"
+            "CREATE TABLE IF NOT EXISTS ledger ("
+            "  id INTEGER PRIMARY KEY, member TEXT NOT NULL,"
+            "  delta INTEGER NOT NULL, kind TEXT, job_id TEXT,"
+            "  reason TEXT NOT NULL, created_at REAL NOT NULL,"
+            "  expires_at REAL NOT NULL);"
+            "CREATE INDEX IF NOT EXISTS idx_ledger_member"
+            " ON ledger(member, expires_at);")
         self.conn.commit()
 
     def _run(self, sql, params=()):
@@ -280,6 +308,15 @@ class PoolStore:
                   " VALUES (?,?,?,NULL)",
                   (token_hash, member, created_at))
 
+    def save_ledger(self, entry):
+        self._run("INSERT OR REPLACE INTO ledger"
+                  " (id, member, delta, kind, job_id, reason,"
+                  " created_at, expires_at)"
+                  " VALUES (?,?,?,?,?,?,?,?)",
+                  (entry["id"], entry["member"], entry["delta"],
+                   entry["kind"], entry["job_id"], entry["reason"],
+                   entry["created_at"], entry["expires_at"]))
+
     def revoke_token(self, token_hash, revoked_at):
         self._run("UPDATE member_tokens SET revoked_at=?"
                   " WHERE token_hash=?", (revoked_at, token_hash))
@@ -288,7 +325,7 @@ class PoolStore:
         with self.lock:
             out = {}
             for table in ("members", "keys", "jobs", "receipts",
-                          "chunks", "member_tokens"):
+                          "chunks", "member_tokens", "ledger"):
                 out[table] = self.conn.execute(
                     "SELECT * FROM %s" % table).fetchall()
             return out
@@ -316,6 +353,14 @@ class PoolState:
         # sha256(member token) -> {"member", "created_at",
         # "revoked_at"} — the token VALUE is never stored.
         self.member_tokens = {}
+        # Credit ledger: list of entries {id, member, delta, kind,
+        # job_id, reason, created_at, expires_at}. Balance is the
+        # sum of unexpired entries (see credit_balance). In-memory
+        # by default; persisted via PoolStore.save_ledger when a
+        # store exists. A restart in in-memory mode wipes it exactly
+        # as it wipes jobs/receipts (documented in DESIGN.md §2).
+        self.ledger = []
+        self._ledger_seq = 0
         self.store = PoolStore(db_path) if db_path else None
         if self.store:
             self._load_from_store()
@@ -355,6 +400,18 @@ class PoolState:
             self.member_tokens[th] = {
                 "member": member, "created_at": created,
                 "revoked_at": revoked}
+        for (lid, member, delta, kind, jid, reason, created,
+             expires) in rows["ledger"]:
+            self.ledger.append(
+                {"id": lid, "member": member, "delta": delta,
+                 "kind": kind, "job_id": jid, "reason": reason,
+                 "created_at": created, "expires_at": expires})
+            self._ledger_seq = max(self._ledger_seq, lid)
+        # Busy signals are ephemeral: after a restart they are
+        # unknown until the next heartbeat (<=30 s away).
+        for rec in self.members.values():
+            rec.setdefault("busy", {})
+            rec.setdefault("busy_at", 0.0)
 
     # -- live sockets (runtime only, never persisted) -------------
     def register_socket(self, member, sock):
@@ -477,7 +534,13 @@ class PoolState:
                 "first_registered_at": _now(),
                 "contributions": [],
                 "tokens_remaining": {},
+                "busy": {},
+                "busy_at": 0.0,
             }
+            # A re-registering node restarts its work: its busy
+            # signal is unknown until the next heartbeat.
+            rec["busy"] = {}
+            rec["busy_at"] = 0.0
             rec["contributions"] = contributions
             if tokens_remaining is not None:
                 rec["tokens_remaining"] = tokens_remaining
@@ -496,9 +559,17 @@ class PoolState:
                     self.store.delete_key(old_key)
                 self.store.save_member(rec)
                 self.store.save_key(key, member)
+            if first:
+                # One-time bootstrap grant (ledger reason
+                # 'bootstrap'): a donating member can consume
+                # immediately. Never re-granted (keyed by member
+                # name, not by key).
+                self._ledger_add_locked(
+                    member, CREDIT_BOOTSTRAP, None, None,
+                    "bootstrap")
             return key, first
 
-    def heartbeat(self, member, tokens_remaining):
+    def heartbeat(self, member, tokens_remaining, busy=None):
         with self.lock:
             rec = self.members.get(member)
             if rec is None:
@@ -506,6 +577,11 @@ class PoolState:
             rec["last_heartbeat"] = _now()
             if tokens_remaining is not None:
                 rec["tokens_remaining"] = tokens_remaining
+            if busy is not None:
+                # Ephemeral by design: never persisted to the
+                # store (a restart resets it to unknown).
+                rec["busy"] = dict(busy)
+                rec["busy_at"] = _now()
             if self.store:
                 self.store.save_member(rec)
             return True
@@ -532,10 +608,73 @@ class PoolState:
                  or True} for c in rec["contributions"]],
             "providers": providers,
             "tokens_remaining": rec["tokens_remaining"],
+            "credit_balance": self._balance_locked(
+                rec["member"], now),
+            "busy": dict(rec.get("busy") or {}),
+            "busy_fresh": bool(rec.get("busy_at") and now
+                               - rec["busy_at"] <= BUSY_STALE_S),
             "last_heartbeat": _iso(rec["last_heartbeat"]),
             "first_registered_at": _iso(
                 rec["first_registered_at"]),
         }
+
+    # -- credit ledger (dynamic router) ---------------------------
+    # Helpers with a _locked suffix assume the caller holds
+    # self.lock (threading.Lock is not reentrant); public wrappers
+    # acquire it. Balances are DERIVED from the ledger (sum of
+    # unexpired entries) — there is no balance column to drift.
+    def _ledger_add_locked(self, member, delta, kind, job_id,
+                           reason, now=None):
+        now = now if now is not None else _now()
+        self._ledger_seq += 1
+        entry = {"id": self._ledger_seq, "member": member,
+                 "delta": delta, "kind": kind, "job_id": job_id,
+                 "reason": reason, "created_at": now,
+                 "expires_at": now + CREDIT_EXPIRY_S}
+        self.ledger.append(entry)
+        if self.store:
+            self.store.save_ledger(entry)
+        return entry
+
+    def _balance_locked(self, member, now=None):
+        now = now if now is not None else _now()
+        return sum(e["delta"] for e in self.ledger
+                   if e["member"] == member
+                   and e["expires_at"] > now)
+
+    def credit_balance(self, member, now=None):
+        with self.lock:
+            return self._balance_locked(member, now)
+
+    def _in_flight_locked(self, member, kind):
+        # Door-side derivation: jobs routed to this member that
+        # have not finished. Always available; the audit source
+        # when the node's busy signal is stale or absent.
+        return sum(1 for j in self.jobs.values()
+                   if j.get("served_by") == member
+                   and j.get("kind") == kind
+                   and j.get("status") in ("queued", "dispatched"))
+
+    def _busy_count_locked(self, rec, kind, now=None):
+        # Fresh node signal wins; stale/absent falls back to the
+        # door-side derivation. A kind missing from a fresh busy
+        # dict is unknown, not zero.
+        now = now if now is not None else _now()
+        busy = rec.get("busy") or {}
+        busy_at = rec.get("busy_at") or 0.0
+        if now - busy_at <= BUSY_STALE_S and kind in busy:
+            return busy[kind]
+        return self._in_flight_locked(rec["member"], kind)
+
+    def kind_offered_live(self, kind):
+        '''True when at least one live member advertises kind
+        (used to tell 402 insufficient-credit from 503 no-member).'''
+        now = _now()
+        with self.lock:
+            return any(
+                self.is_live(r, now) and any(
+                    c["kind"] == kind for c in r["contributions"])
+                for r in self.members.values())
 
     def member_for_key(self, key):
         with self.lock:
@@ -559,32 +698,66 @@ class PoolState:
         # (a member with one provider reports one number anyway).
         return max(toks.values())
 
-    def pick_member(self, kind):
-        """House-neutral router. Candidates: live members
-        advertising kind. Prefer highest tokens_remaining %
-        among members above ROUTE_FLOOR_PCT. Members with no
-        signal are eligible with score 0. Tie-break: earliest
-        registration, then member name. Returns (record, pct)
-        or (None, None) when nobody can serve the kind."""
+    def pick_ranked(self, kind, consumer=None, exclude=()):
+        """Dynamic-router pick (evolves pick_member).
+        Candidates: live members advertising kind, with >=1 live
+        contribution. Credit gate: the consumer's unexpired
+        balance must cover CREDIT_RATES[kind] — unless the
+        candidate IS the consumer (self-serve moves no credit).
+        Ranking: (1) free before busy (fresh busy count 0 first;
+        stale/absent falls back to the door-side in-flight count);
+        (2) lowest in-flight count; (3) highest credit balance;
+        (4) highest tokens_remaining % (kept as a late tie-breaker
+        for backward compatibility); (5) earliest registration,
+        then member name. Returns ranked member RECORDS (best
+        first); the caller tries them in order for fallback."""
         now = _now()
+        rate = CREDIT_RATES.get(kind, 0)
+        # The CONSUMER's balance is the gate (D2): a consumer who
+        # cannot pay may only be served by itself (self-serve
+        # moves no credit). Computed once; a candidate's own
+        # balance never gates it from serving — serving is how a
+        # member earns.
+        consumer_bal = (self._balance_locked(consumer, now)
+                        if consumer is not None else None)
         cands = []
         with self.lock:
             for rec in self.members.values():
+                name = rec["member"]
+                if name in exclude:
+                    continue
                 if not self.is_live(rec, now):
                     continue
                 if not any(c["kind"] == kind
                            for c in rec["contributions"]):
                     continue
+                if not rec["contributions"]:
+                    continue
                 pct = self.provider_pct(rec, kind)
                 if pct is not None and pct <= ROUTE_FLOOR_PCT:
                     continue  # below the floor: nothing routed
-                cands.append((-(pct if pct is not None else 0),
-                              rec["first_registered_at"],
-                              rec["member"], rec, pct))
-        if not cands:
+                bal = self._balance_locked(name, now)
+                if (consumer_bal is not None and name != consumer
+                        and consumer_bal < rate):
+                    continue  # credit gate (D2): the consumer
+                # cannot pay this kind; only self-serve may run.
+                busy = self._busy_count_locked(rec, kind, now)
+                cands.append((busy, -bal,
+                              -(pct if pct is not None else 0),
+                              rec["first_registered_at"], name,
+                              rec))
+        cands.sort(key=lambda t: (t[0], t[1], t[2], t[3], t[4]))
+        return [c[5] for c in cands]
+
+    def pick_member(self, kind):
+        """Backward-compatible single pick: the best-ranked
+        candidate for an unknown consumer (the credit gate
+        applies). Returns (record, pct) or (None, None)."""
+        ranked = self.pick_ranked(kind)
+        if not ranked:
             return None, None
-        cands.sort(key=lambda t: (t[0], t[1], t[2]))
-        return cands[0][3], cands[0][4]
+        rec = ranked[0]
+        return rec, self.provider_pct(rec, kind)
 
     # -- jobs ------------------------------------------------------
     def new_job(self, kind, consumer, input_body, served_by):
@@ -598,6 +771,9 @@ class PoolState:
             "partial_len": 0, "result": None, "error": None,
             "dispatched_at": None, "local_job": None,
             "chunks": [],
+            # Router fallback bookkeeping: members already tried
+            # for this job, and per-attempt failure notes.
+            "tried": [], "attempts": [],
         }
         with self.lock:
             self.jobs[jid] = job
@@ -669,6 +845,30 @@ class PoolState:
                 job["error"] = error
             else:
                 job["result"] = result
+            # Credit transfer (dynamic router, D2): on
+            # success only, move CREDIT_RATES[kind] from consumer
+            # to server, atomically with the receipt write (this
+            # method already holds the lock). Self-serve moves
+            # nothing. The transfer is capped at the consumer's
+            # balance (no negative balances); a shortfall is
+            # recorded on the receipt, never silently minted.
+            rate = CREDIT_RATES.get(job["kind"], 0)
+            transfer = 0
+            shortfall = 0
+            if job["status"] == "done" and rate > 0:
+                consumer = job["consumer"]
+                server = job["served_by"]
+                if consumer != server:
+                    bal = self._balance_locked(consumer, now)
+                    transfer = min(bal, rate)
+                    shortfall = rate - transfer
+                    if transfer > 0:
+                        self._ledger_add_locked(
+                            consumer, -transfer, job["kind"], jid,
+                            "spend", now)
+                        self._ledger_add_locked(
+                            server, transfer, job["kind"], jid,
+                            "earn", now)
             receipt = {
                 "job_id": jid, "kind": job["kind"],
                 "consumer": job["consumer"],
@@ -679,12 +879,34 @@ class PoolState:
                                   * 1000),
                 "tokens_in": tokens_in, "tokens_out": tokens_out,
                 "status": job["status"],
+                "credit_transfer": transfer,
+                "credit_shortfall": shortfall,
+                "attempts": list(job.get("attempts") or []),
             }
             self.receipts[jid] = receipt
             if self.store:
                 self.store.save_job(job)
                 self.store.save_receipt(receipt)
             return job
+
+    def requeue_for_fallback(self, jid, error):
+        """A node failed a job it was pushed (/fail). If router
+        attempts remain, requeue the job so dispatch can try the
+        next ranked member; otherwise return False and the caller
+        completes it as an error. Called with no lock held."""
+        with self.lock:
+            job = self.jobs.get(jid)
+            if job is None or job["status"] in ("done", "error"):
+                return False
+            if len(job.get("tried") or []) >= CREDIT_MAX_ATTEMPTS:
+                return False
+            job.setdefault("attempts", []).append(
+                {"member": job.get("served_by"), "error": error})
+            job["status"] = "queued"
+            job["dispatched_at"] = None
+            if self.store:
+                self.store.save_job(job)
+            return True
 
     def pending_for(self, member):
         """Node-collectable jobs for this member: queued jobs
@@ -849,15 +1071,17 @@ def fulfill_local(job):
     """Fulfill a job routed to the local member via the REAL local
     gateway (:8765). Runs in a worker thread. Never invents a
     reply/transcript: a gateway error, empty result, or timeout
-    becomes a job error."""
+    becomes a job error.
+    Router change: returns None on success (job completed inside)
+    or an error string on failure (job NOT completed — dispatch
+    tries the next ranked member)."""
     kind = job["kind"]
     jid = job["id"]
     path = LOCAL_PATHS.get(kind)
     if path is None:
-        STATE.complete_job(
-            jid, error="no local leg for kind %r (video is "
-            "region-blocked; no working leg to route to)" % kind)
-        return
+        return ("no local leg for kind %r (video is "
+                "region-blocked; no working leg to route to)"
+                % kind)
     try:
         st, resp = _gateway_req("POST", path, body=job["input"])
         if st not in (200, 202):
@@ -927,8 +1151,9 @@ def fulfill_local(job):
                        or rec.get("tokens_in")),
             tokens_out=(result.get("tokens_out")
                         or rec.get("tokens_out")))
+        return None
     except Exception as e:
-        STATE.complete_job(jid, error=str(e)[:300])
+        return str(e)[:300]
 
 
 def fulfill_http(job, endpoint):
@@ -954,48 +1179,39 @@ def fulfill_http(job, endpoint):
             jid, result=resp,
             tokens_in=resp.get("tokens_in"),
             tokens_out=resp.get("tokens_out"))
+        return None
     except Exception as e:
-        STATE.complete_job(jid, error=str(e)[:300])
+        return str(e)[:300]
 
 
-def dispatch(job):
-    """Route a queued job to its member and fulfill it. Runs in a
-    worker thread so POST /pool/jobs returns 202 immediately."""
+def _attempt(job, rec):
+    """One router attempt against one ranked candidate. Returns
+    None when the job is now dispatched or completed, or an error
+    string when this candidate failed (job NOT completed — the
+    caller tries the next candidate)."""
     kind = job["kind"]
-    served_by = job["served_by"]
-    with STATE.lock:
-        rec = STATE.members.get(served_by)
-    if rec is None:
-        STATE.complete_job(job["id"],
-                           error="serving member vanished")
-        return
+    served_by = rec["member"]
     contrib = next((c for c in rec["contributions"]
                     if c["kind"] == kind), None)
     if contrib is None:
-        STATE.complete_job(
-            job["id"], error="member no longer offers %s" % kind)
-        return
+        return "member no longer offers %s" % kind
     mode = contrib.get("mode")
     if served_by == LOCAL_MEMBER:
         # The host IS this member's node: fulfill inline via the
         # real local gateway, whatever mode was registered.
-        fulfill_local(job)
-    elif mode == "http":
+        return fulfill_local(job)
+    if mode == "http":
         endpoint = contrib.get("endpoint")
         if not endpoint:
-            STATE.complete_job(
-                job["id"],
-                error="http member %s registered no endpoint for "
-                "%s" % (served_by, kind))
-            return
-        fulfill_http(job, endpoint)
-    elif mode == "node":
+            return ("http member %s registered no endpoint for "
+                    "%s" % (served_by, kind))
+        return fulfill_http(job, endpoint)
+    if mode == "node":
         # Live socket first: push the job record down the member's
-        # WSS /internal/stream. No live socket (or a failed send):
-        # the job stays queued — the node collects it via
-        # GET /internal/pending, or the connect sweep pushes it
-        # when the member's socket comes up. The reaper errors it
-        # if the deadline passes unfulfilled.
+        # WSS /internal/stream. A failed send is an attempt
+        # failure (the next ranked member is tried now); a
+        # successful push leaves the job dispatched for the node
+        # to complete via /internal/node/* callbacks.
         payload = {"id": job["id"], "kind": kind,
                    "consumer": job["consumer"], **job["input"]}
         if STATE.push_job(served_by, {"type": "job",
@@ -1005,9 +1221,69 @@ def dispatch(job):
                 job["dispatched_at"] = _now()
             if STATE.store:
                 STATE.store.save_job(job)
-    else:
-        STATE.complete_job(job["id"],
-                           error="unknown mode %r" % (mode,))
+            return None
+        return "node push failed (no live socket for %s)" \
+            % served_by
+    return "unknown mode %r" % (mode,)
+
+
+def dispatch(job):
+    """Route a queued job to its member and fulfill it. Runs in a
+    worker thread so POST /pool/jobs returns 202 immediately.
+    Router change: loops over the ranked candidates from
+    pick_ranked (best first), up to CREDIT_MAX_ATTEMPTS, trying
+    the next member when one fails. Only when the ranked list is
+    exhausted (or the deadline hits) does the job complete as an
+    error."""
+    kind = job["kind"]
+    jid = job["id"]
+    deadline = _now() + DEADLINE_S.get(kind, DEFAULT_DEADLINE_S)
+    while True:
+        with STATE.lock:
+            if job["status"] in ("done", "error"):
+                return
+            tried = list(job.get("tried") or [])
+            # The job itself must not count toward any member's
+            # in-flight load while we rank: clear served_by first.
+            # (Submit presets served_by with its advisory pick;
+            # without this the job counts as 1 in-flight against
+            # that member and the router systematically avoids
+            # its own first pick.)
+            job["served_by"] = None
+        ranked = STATE.pick_ranked(kind, consumer=job["consumer"],
+                                   exclude=tried)
+        if not ranked:
+            STATE.complete_job(
+                jid, error="no live member offers kind %r "
+                "(all tried: %s)"
+                % (kind, ",".join(tried) or "none"))
+            return
+        rec = ranked[0]
+        served_by = rec["member"]
+        with STATE.lock:
+            job["served_by"] = served_by
+            job.setdefault("tried", []).append(served_by)
+            if STATE.store:
+                STATE.store.save_job(job)
+        err = _attempt(job, rec)
+        if err is None:
+            return
+        with STATE.lock:
+            job.setdefault("attempts", []).append(
+                {"member": served_by, "error": err[:300]})
+            if STATE.store:
+                STATE.store.save_job(job)
+        if _now() >= deadline:
+            STATE.complete_job(
+                jid, error="deadline exceeded during fallback: "
+                "%s" % err[:200])
+            return
+        if len(job.get("tried") or []) >= CREDIT_MAX_ATTEMPTS:
+            STATE.complete_job(
+                jid, error="all %d router attempts failed; "
+                "last: %s" % (CREDIT_MAX_ATTEMPTS, err[:200]))
+            return
+        # Loop: re-pick excluding the tried members.
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1268,6 +1544,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         member = body.get("member")
         toks = body.get("tokens_remaining")
+        busy = body.get("busy")
         if not isinstance(member, str) or not member.strip():
             self._send(400, {"error": "heartbeat needs "
                 "{member: str}"})
@@ -1284,7 +1561,25 @@ class Handler(BaseHTTPRequestHandler):
                         "tokens_remaining[%r] must be 0..100"
                         % (prov,)})
                     return
-        ok = STATE.heartbeat(member.strip(), toks)
+        if busy is not None:
+            # Optional idle signal: {kind: in-flight count}.
+            # Unknown kinds / non-int / negative values are 400;
+            # a missing kind is unknown, never zero.
+            if not isinstance(busy, dict):
+                self._send(400, {"error": "busy must be "
+                    "{kind: in-flight count}"})
+                return
+            for k, v in busy.items():
+                if k not in KNOWN_KINDS:
+                    self._send(400, {"error": "busy has "
+                        "unknown kind %r" % (k,)})
+                    return
+                if (not isinstance(v, int) or isinstance(v, bool)
+                        or v < 0):
+                    self._send(400, {"error": "busy[%r] must be "
+                        "an int >= 0" % (k,)})
+                    return
+        ok = STATE.heartbeat(member.strip(), toks, busy)
         if not ok:
             self._send(404, {"error": "unknown member %r"
                              % (member,)})
@@ -1456,11 +1751,20 @@ class Handler(BaseHTTPRequestHandler):
             self._send(400, {"error": "chat needs text or "
                 "messages"})
             return
-        member_rec, _pct = STATE.pick_member(kind)
-        if member_rec is None:
-            self._send(503, {"error": "no live member offers "
-                "kind %r" % kind})
+        ranked = STATE.pick_ranked(kind, consumer=consumer)
+        if not ranked:
+            # Nobody can serve: distinguish "no member offers
+            # the kind" (503) from "members offer it but the
+            # consumer cannot pay" (402 insufficient credit).
+            if STATE.kind_offered_live(kind):
+                self._send(402, {"error": "insufficient credit "
+                    "for kind %r (rate %d)"
+                    % (kind, CREDIT_RATES.get(kind, 0))})
+            else:
+                self._send(503, {"error": "no live member offers "
+                    "kind %r" % kind})
             return
+        member_rec = ranked[0]
         input_body = {k: v for k, v in body.items()
                       if k not in ("kind", "consumer")}
         job = STATE.new_job(kind, consumer, input_body,
@@ -1499,8 +1803,15 @@ class Handler(BaseHTTPRequestHandler):
             if body is None:
                 self._send(400, {"error": "invalid JSON body"})
                 return
-            STATE.complete_job(jid, error=str(
-                body.get("error", "node failed"))[:300])
+            err = str(body.get("error", "node failed"))[:300]
+            if STATE.requeue_for_fallback(jid, err):
+                # Router fallback: another ranked member gets a
+                # try in a fresh dispatch thread.
+                threading.Thread(target=dispatch,
+                                 args=(job,), daemon=True).start()
+                self._send(200, {"ok": True, "requeued": True})
+                return
+            STATE.complete_job(jid, error=err)
             self._send(200, {"ok": True})
             return
         if what == "file":
