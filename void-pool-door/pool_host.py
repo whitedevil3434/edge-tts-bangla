@@ -115,7 +115,7 @@ import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-VERSION = "void-pool-host v1 (local/dev only)"
+VERSION = "void-pool-host v1.3 (door-patch-v3, invite join)"
 DEFAULT_PORT = 18770
 
 # Kinds the pool knows. video has no working leg on our side
@@ -177,6 +177,103 @@ LOCAL_MEMBER = os.environ.get("POOL_HOST_LOCAL_MEMBER", "zini")
 # the file lives next to the service when the operator points it there
 # (conventionally <pool-host dir>/pool_host.db).
 POOL_HOST_DB = os.environ.get("POOL_HOST_DB") or None
+
+# --- Invite join (door-patch-v3, 2026-12-03) -----------------------
+# Keyless join: the Keeper's frontend page mints a one-time,
+# name-bound, short-expiry invite code at this door
+# (POST /pool/invite); the joining agent redeems it inside
+# POST /pool/register; the code is burned on use and the door
+# issues the member's personal pool key. No house token travels
+# in the join block.
+#
+# Mint authorisation: the caller presents the house invite key in
+# the X-Invite-Key header. The door only ever compares and stores
+# its SHA-256. Sources, in precedence order:
+#   1. POOL_INVITE_KEY (plaintext env; hashed at first use)
+#   2. POOL_INVITE_KEY_SHA256 (hex env)
+#   3. POOL_INVITE_KEY_FILE (default: invite_mint_key.txt beside
+#      this file — the Keeper reads the value from there himself)
+#   4. INVITE_KEY_SHA256 below: the hash of the current house
+#      invite key, baked in at patch time. Rotating the key =
+#      new value in the Keeper's file + this hash updated +
+#      redeploy; the Keeper then re-enters the new value once.
+# The plaintext key never appears in this file, in logs, or in
+# any response.
+INVITE_KEY_SHA256 = \
+    "1f3addb4cd183db03436b546c5baf79c5ce122c51787a9910634483e3693c6ea"
+INVITE_TTL_DEFAULT_S = 24 * 3600
+INVITE_TTL_MIN_S = 60
+INVITE_TTL_MAX_S = 7 * 24 * 3600
+# Failed mint attempts per source IP: a light throttle (the key
+# itself is a 256-bit random token; this is hygiene).
+INVITE_FAIL_WINDOW_S = 600
+INVITE_FAIL_MAX = 10
+
+_invite_key_hash_cache = {"hash": None}
+
+
+def _invite_key_hash():
+    """SHA-256 hex of the house invite key, or None when minting
+    is not configured on this door. Never returns the key."""
+    if _invite_key_hash_cache["hash"] is not None:
+        return _invite_key_hash_cache["hash"] or None
+    h = None
+    plain = os.environ.get("POOL_INVITE_KEY") or ""
+    if plain.strip():
+        h = hashlib.sha256(plain.strip().encode()).hexdigest()
+    if h is None:
+        hexenv = (os.environ.get("POOL_INVITE_KEY_SHA256")
+                  or "").strip().lower()
+        if hexenv:
+            h = hexenv
+    if h is None:
+        path = os.environ.get(
+            "POOL_INVITE_KEY_FILE",
+            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "invite_mint_key.txt"))
+        try:
+            with open(path) as f:
+                val = f.read().strip()
+            if val:
+                h = hashlib.sha256(val.encode()).hexdigest()
+        except OSError:
+            pass
+    if h is None and INVITE_KEY_SHA256:
+        h = INVITE_KEY_SHA256
+    _invite_key_hash_cache["hash"] = h or ""
+    return h
+
+
+def _invite_code_hash(code):
+    return hashlib.sha256(code.encode()).hexdigest()
+
+
+def _valid_member_name(name):
+    if not (2 <= len(name) <= 32):
+        return False
+    return all(c.isalnum() or c in "_-" for c in name)
+
+
+class InviteError(Exception):
+    """Registration refused on invite / member-key grounds."""
+
+
+_MINT_FAILS = {}
+_MINT_FAILS_LOCK = threading.Lock()
+
+
+def _mint_throttled(ip):
+    now = _now()
+    with _MINT_FAILS_LOCK:
+        fails = [t for t in _MINT_FAILS.get(ip, [])
+                 if now - t < INVITE_FAIL_WINDOW_S]
+        _MINT_FAILS[ip] = fails
+        return len(fails) >= INVITE_FAIL_MAX
+
+
+def _mint_failed(ip):
+    with _MINT_FAILS_LOCK:
+        _MINT_FAILS.setdefault(ip, []).append(_now())
 # RFC 6455 WebSocket GUID (a protocol constant, not a secret).
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 HOUSE_KEY_FILE = os.environ.get(
@@ -353,6 +450,15 @@ class PoolState:
         # sha256(member token) -> {"member", "created_at",
         # "revoked_at"} — the token VALUE is never stored.
         self.member_tokens = {}
+        # Invite join (door-patch-v3): sha256(code) ->
+        # {"member", "created_at", "expires_at", "used_at",
+        # "key_fp"}. The code VALUE is never stored. In-memory
+        # only, even on store-backed doors: an invite lives at
+        # most INVITE_TTL_MAX_S, an unredeemed one is re-minted
+        # in one click, and a door restart already forces every
+        # node to re-register — losing outstanding invites with
+        # the registry is consistent, documented behaviour.
+        self.invites = {}
         # Credit ledger: list of entries {id, member, delta, kind,
         # job_id, reason, created_at, expires_at}. Balance is the
         # sum of unexpired entries (see credit_balance). In-memory
@@ -526,8 +632,57 @@ class PoolState:
             return self.members.get(rec["member"])
 
     # -- members ---------------------------------------------------
-    def register(self, member, contributions, tokens_remaining):
+    def mint_invite(self, member, ttl_s):
+        """Create a one-time invite bound to `member`. Returns
+        (code, expires_at); only the code's hash is kept."""
+        code = secrets.token_urlsafe(24)
+        now = _now()
         with self.lock:
+            self.invites[_invite_code_hash(code)] = {
+                "member": member, "created_at": now,
+                "expires_at": now + ttl_s, "used_at": None,
+                "key_fp": None}
+        return code, now + ttl_s
+
+    def key_fp_for(self, member):
+        with self.lock:
+            rec = self.members.get(member)
+            return rec.get("key_fp") if rec else None
+
+    def register(self, member, contributions, tokens_remaining,
+                 invite_code=None, key_fp=None):
+        with self.lock:
+            if invite_code is not None:
+                # Invite redemption (door-patch-v3): validate and
+                # BURN the code inside the same lock that performs
+                # the registration, so a code can never be spent
+                # twice. Any failure refuses the registration.
+                inv = self.invites.get(_invite_code_hash(invite_code))
+                if inv is None:
+                    raise InviteError("invite not recognised")
+                if inv["used_at"] is not None:
+                    raise InviteError("invite already used")
+                if _now() > inv["expires_at"]:
+                    raise InviteError("invite expired")
+                if inv["member"] != member:
+                    raise InviteError(
+                        "invite was minted for a different member")
+                inv["used_at"] = _now()
+                if key_fp:
+                    inv["key_fp"] = key_fp
+            elif key_fp:
+                # A member who joined by invite binds its pool
+                # identity to a key generated on its own machine
+                # (only the SHA-256 fingerprint is ever sent). A
+                # later plain re-register presenting a DIFFERENT
+                # fingerprint is refused; a fresh invite is the
+                # reset path (it overwrites the fingerprint).
+                existing = self.members.get(member)
+                if (existing and existing.get("key_fp")
+                        and existing["key_fp"] != key_fp):
+                    raise InviteError(
+                        "member key mismatch for %s — a fresh "
+                        "invite resets the member key" % member)
             first = member not in self.members
             rec = self.members.get(member) or {
                 "member": member,
@@ -554,6 +709,12 @@ class PoolState:
             rec["pool_key"] = key
             self.members[member] = rec
             self.keys[key] = member
+            if invite_code is not None:
+                rec["via_invite"] = True
+                if key_fp:
+                    rec["key_fp"] = key_fp
+            elif key_fp and not rec.get("key_fp"):
+                rec["key_fp"] = key_fp
             if self.store:
                 if old_key:
                     self.store.delete_key(old_key)
@@ -602,6 +763,7 @@ class PoolState:
         return {
             "member": rec["member"],
             "status": "live" if live else "down",
+            "via_invite": bool(rec.get("via_invite")),
             "access": bool(live and rec["contributions"]),
             "contributions": [
                 {k: v for k, v in c.items() if k != "endpoint"
@@ -1298,9 +1460,26 @@ class Handler(BaseHTTPRequestHandler):
         raw = json.dumps(obj).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        # The Keeper's frontend page reads this door cross-origin
+        # (roster + invite mint). Credential-bearing routes still
+        # check their own headers; the header alone grants nothing.
+        self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
+
+    def do_OPTIONS(self):
+        # CORS preflight (door-patch-v3): the frontend page calls
+        # POST /pool/invite cross-origin with a custom header.
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods",
+                         "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers",
+                         "Content-Type, X-Invite-Key, X-Pool-Key, "
+                         "X-Member-Key, X-Member-Token")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def _body(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -1360,6 +1539,7 @@ class Handler(BaseHTTPRequestHandler):
                              "heartbeat_timeout_s":
                                  HEARTBEAT_TIMEOUT_S,
                              "jobs": len(STATE.jobs),
+                             "invite_join": True,
                              "members": len(STATE.members)})
             return
         if path == "/pool":
@@ -1440,6 +1620,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if path == "/pool/invite":
+            self._handle_invite()
+            return
         if path == "/pool/register":
             self._handle_register()
             return
@@ -1527,15 +1710,84 @@ class Handler(BaseHTTPRequestHandler):
                         "tokens_remaining[%r] must be 0..100"
                         % (prov,)})
                     return
-        key, _first = STATE.register(member, cleaned, toks)
+        invite_code = body.get("invite_code")
+        if invite_code is not None and not isinstance(invite_code,
+                                                      str):
+            self._send(400, {"error": "invite_code must be a "
+                             "string"})
+            return
+        key_fp = body.get("key_fp")
+        if key_fp is not None and not isinstance(key_fp, str):
+            self._send(400, {"error": "key_fp must be a string"})
+            return
+        try:
+            key, _first = STATE.register(
+                member, cleaned, toks,
+                invite_code=(invite_code.strip()
+                             if invite_code else None),
+                key_fp=(key_fp.strip().lower()
+                        if key_fp else None))
+        except InviteError as e:
+            self._send(403, {"error": str(e)})
+            return
         self._send(200, {
             "pool_key": key,
             "member": member,
             "access": bool(cleaned),
             "contributions": cleaned,
+            "via_invite": bool(invite_code),
             # The key is returned ONCE, in this response only.
             # It is never logged and never listed by GET /pool.
         })
+
+    def _handle_invite(self):
+        """Mint a one-time join invite (door-patch-v3).
+
+        Authorised by the house invite key in the X-Invite-Key
+        header; only its SHA-256 is compared. The minted code is
+        returned ONCE, in this response — the door stores only
+        its hash, the member name it is bound to, and its expiry.
+        """
+        ip = self.client_address[0] if self.client_address else "?"
+        if _mint_throttled(ip):
+            self._send(429, {"error": "too many failed invite "
+                             "attempts — try again later"})
+            return
+        want = _invite_key_hash()
+        if not want:
+            self._send(503, {"error": "invite minting is not "
+                             "configured on this door"})
+            return
+        presented = self.headers.get("X-Invite-Key") or ""
+        if not presented or not secrets.compare_digest(
+                _invite_code_hash(presented.strip()), want):
+            _mint_failed(ip)
+            self._send(401, {"error": "missing or wrong "
+                             "X-Invite-Key"})
+            return
+        body = self._body()
+        if body is None:
+            self._send(400, {"error": "invalid JSON body"})
+            return
+        member = body.get("member")
+        if (not isinstance(member, str)
+                or not _valid_member_name(member.strip())):
+            self._send(400, {"error": "invite needs {member: a "
+                             "2-32 char name of letters, digits, "
+                             "_ or -}"})
+            return
+        member = member.strip()
+        ttl = body.get("ttl_s", INVITE_TTL_DEFAULT_S)
+        if not isinstance(ttl, (int, float)) \
+                or isinstance(ttl, bool):
+            self._send(400, {"error": "ttl_s must be a number"})
+            return
+        ttl = max(INVITE_TTL_MIN_S,
+                  min(INVITE_TTL_MAX_S, int(ttl)))
+        code, expires_at = STATE.mint_invite(member, ttl)
+        self._send(200, {"invite_code": code, "member": member,
+                         "expires_at": _iso(expires_at),
+                         "expires_in_s": ttl})
 
     def _handle_heartbeat(self):
         body = self._body()
@@ -1579,6 +1831,19 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(400, {"error": "busy[%r] must be "
                         "an int >= 0" % (k,)})
                     return
+        mk = self.headers.get("X-Member-Key")
+        if mk:
+            # Members who joined by invite (door-patch-v3) bind
+            # their liveness to the key generated on their own
+            # machine; only its SHA-256 fingerprint is on record.
+            # A presented key that does not match is refused; no
+            # header at all stays the pre-v3 behaviour.
+            fp = STATE.key_fp_for(member.strip())
+            if fp and not secrets.compare_digest(
+                    _invite_code_hash(mk.strip()), fp):
+                self._send(403, {"error": "member key mismatch "
+                                 "for %s" % (member,)})
+                return
         ok = STATE.heartbeat(member.strip(), toks, busy)
         if not ok:
             self._send(404, {"error": "unknown member %r"
