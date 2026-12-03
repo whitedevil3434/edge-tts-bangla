@@ -1748,6 +1748,11 @@ class Handler(BaseHTTPRequestHandler):
         returned ONCE, in this response — the door stores only
         its hash, the member name it is bound to, and its expiry.
         """
+        # Drain the body FIRST, before any refusal: on a
+        # kept-alive socket an unread body is parsed as the next
+        # request line (the request-gluing trap), so every early
+        # return above the read would poison a pooled connection.
+        body = self._body()
         ip = self.client_address[0] if self.client_address else "?"
         if _mint_throttled(ip):
             self._send(429, {"error": "too many failed invite "
@@ -1765,7 +1770,6 @@ class Handler(BaseHTTPRequestHandler):
             self._send(401, {"error": "missing or wrong "
                              "X-Invite-Key"})
             return
-        body = self._body()
         if body is None:
             self._send(400, {"error": "invalid JSON body"})
             return
