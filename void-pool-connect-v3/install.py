@@ -200,9 +200,13 @@ def main():
           0o600)
     if a.gateway_key_file:
         dst = os.path.join(HERE, "key.txt")
-        shutil.copyfile(a.gateway_key_file, dst)
-        os.chmod(dst, 0o600)
-        print("gateway key installed (value not shown)")
+        if os.path.abspath(a.gateway_key_file) == os.path.abspath(dst):
+            os.chmod(dst, 0o600)
+            print("gateway key already in place (value not shown)")
+        else:
+            shutil.copyfile(a.gateway_key_file, dst)
+            os.chmod(dst, 0o600)
+            print("gateway key installed (value not shown)")
     if a.token_health >= 0:
         write(os.path.join(HERE, "token-health.json"),
               json.dumps({"provider": "muse",
